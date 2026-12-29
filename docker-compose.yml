@@ -1,0 +1,74 @@
+# Backups are a documented manual step, not a service:
+#   scripts/backup_db.sh                    -> backups/travel-<UTC stamp>.dump (pg_dump via `exec db`)
+#   scripts/restore_db.sh backups/<file>    -> drops and reloads the database (stop api+worker first)
+# Schedule backup_db.sh from cron/systemd on the host and copy backups/ off the machine.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: travel
+      POSTGRES_PASSWORD: travel
+      POSTGRES_DB: travel
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U travel"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build: .
+    command: alembic upgrade head
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://travel:travel@db:5432/travel
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://travel:travel@db:5432/travel
+      REDIS_URL: redis://redis:6379/0
+      RUN_MODE: worker
+      # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318   # enable tracing (see .env.example)
+    ports: ["8000:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: python -m app.worker
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://travel:travel@db:5432/travel
+      REDIS_URL: redis://redis:6379/0
+      RUN_MODE: worker
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  web:
+    build: ./web
+    environment:
+      BACKEND_URL: http://api:8000
+    env_file: web/.env.local
+    ports: ["3000:3000"]
+    depends_on: [api]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
